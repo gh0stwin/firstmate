@@ -232,10 +232,17 @@ case "${1:-} ${2:-}" in
 esac
 exit "${FM_TEST_GH_AXI_RC:-0}"
 SH
+  # Plain glab, reproducing the real CLI's contract: its field output on stdout
+  # and exit 0 on success, and a non-zero exit with no stdout on any failure.
   # The poll and the merge path both read the merge request as JSON
   # (-F json), so that form serves one JSON record whose state and head
   # pipeline a case controls; the degraded detail fetch reads the failed
   # jobs of a pipeline and its failed bridges through the same CLI.
+  # With FM_TEST_GLAB_JSON=1 a `mr view ... -F json` call instead answers with
+  # the two fields of the merge request's JSON view that arming reads, its draft
+  # state and its head; with FM_TEST_GLAB_JSON=field it answers with the field
+  # output, modelling a forge whose JSON view is unreadable; the default keeps
+  # the full record the poll cases pin.
   cat > "$fakebin/glab" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FM_TEST_GLAB_LOG"
@@ -246,6 +253,16 @@ case " $* " in
 esac
 case " $* " in
   *" -F json "*)
+    if [ "${FM_TEST_GLAB_JSON:-}" = field ]; then
+      printf 'title:\tfixture merge request\nstate:\t%s\nauthor:\tsomeone\n' "${FM_TEST_GLAB_STATE:-opened}"
+      exit 0
+    fi
+    if [ "${FM_TEST_GLAB_JSON:-0}" = 1 ]; then
+      printf '{"work_in_progress":%s,"sha":"%s"}\n' \
+        "${FM_TEST_GLAB_MR_WIP:-false}" \
+        "${FM_TEST_GLAB_MR_SHA-1111111111111111111111111111111111111111}"
+      exit 0
+    fi
     # The arming probe records, at each record read, whether task-a's poll
     # was already published and whether its control lock was held.
     if [ -n "${FM_TEST_GLAB_ARMING_PROBE:-}" ]; then
@@ -259,7 +276,7 @@ case " $* " in
       printf '%s\n' "$probe" >> "$FM_TEST_GLAB_LOG.probe"
     fi
     [ -z "${FM_TEST_GLAB_STATE_AFTER:-}" ] || [ ! -e "$FM_TEST_GLAB_LOG.train" ] || FM_TEST_GLAB_STATE=$FM_TEST_GLAB_STATE_AFTER
-    printf '%s\n' "{\"state\":\"${FM_TEST_GLAB_STATE:-opened}\",\"detailed_merge_status\":\"${FM_TEST_GLAB_DETAIL:-mergeable}\",\"sha\":\"11568153bd75a30fd956da9ba7c1172ae556ada7\",\"head_pipeline\":{\"id\":${FM_TEST_GLAB_PIPELINE_ID:-941},\"status\":\"${FM_TEST_GLAB_PIPELINE:-success}\",\"sha\":\"37cf1cd139d2810616986b103feb45fead258fe4\"}}"
+    printf '%s\n' "{\"state\":\"${FM_TEST_GLAB_STATE:-opened}\",\"detailed_merge_status\":\"${FM_TEST_GLAB_DETAIL:-mergeable}\",\"sha\":\"${FM_TEST_GLAB_MR_SHA-11568153bd75a30fd956da9ba7c1172ae556ada7}\",\"head_pipeline\":{\"id\":${FM_TEST_GLAB_PIPELINE_ID:-941},\"status\":\"${FM_TEST_GLAB_PIPELINE:-success}\",\"sha\":\"37cf1cd139d2810616986b103feb45fead258fe4\"}}"
     ;;
   *" api "*)
     [ "${FM_TEST_GLAB_API_FAIL:-0}" = 0 ] || exit 1
@@ -800,6 +817,87 @@ test_draft_pull_request_is_not_armed() {
 # task in the mate's own home, which arms its own watch, so arming one here is
 # refused before anything is recorded - a poll on the mate would otherwise mark
 # the merge notified and queue the mate itself for teardown as landed work.
+test_gitlab_arm_records_head_and_refuses_draft() {
+  local dir head url rc out nojq bindir entry name
+  url=https://gitlab.example/group/subgroup/project/-/merge_requests/7
+
+  # Arming reads one JSON view of the merge request: the head it reports is
+  # recorded as pr_head exactly as the GitHub arm records gh's headRefOid.
+  dir=$(make_case gitlab-arm-head)
+  write_task_meta "$dir"
+  head=$(git -C "$dir/wt" rev-parse HEAD)
+  FM_TEST_GLAB_JSON=1 FM_TEST_GLAB_MR_SHA=$head run_check_entry "$dir" task-a "$url" \
+    > "$dir/stdout" 2> "$dir/stderr" || fail "arming a readable GitLab merge request refused"
+  grep -qxF "pr=$url" "$dir/home/state/task-a.meta" \
+    || fail "arming did not record the GitLab merge request URL"
+  grep -qxF "pr_head=$head" "$dir/home/state/task-a.meta" \
+    || fail "arming did not record the merge request head the forge reported"
+  [ -f "$dir/home/state/task-a.check.sh" ] || fail "a readable merge request was not armed"
+
+  # A work_in_progress draft refuses exactly like the GitHub draft refusal.
+  dir=$(make_case gitlab-arm-draft)
+  write_task_meta "$dir"
+  cp "$dir/home/state/task-a.meta" "$dir/meta.before"
+  set +e
+  FM_TEST_GLAB_JSON=1 FM_TEST_GLAB_MR_WIP=true run_check_entry "$dir" task-a "$url" \
+    > "$dir/stdout" 2> "$dir/stderr"; rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "arming accepted a draft merge request"
+  grep -qi 'draft' "$dir/stderr" || fail "the merge request refusal did not name the draft state"
+  grep -qF "$url" "$dir/stderr" || fail "the merge request refusal did not name the merge request"
+  cmp -s "$dir/meta.before" "$dir/home/state/task-a.meta" \
+    || fail "a refused draft changed the task metadata"
+  [ ! -e "$dir/home/state/task-a.check.sh" ] || fail "a refused draft armed a poll"
+
+  # An unreadable draft state, answered as field output instead of JSON, does
+  # not refuse and records no head, matching how the head read is optional.
+  dir=$(make_case gitlab-arm-unreadable)
+  write_task_meta "$dir"
+  FM_TEST_GLAB_JSON=field run_check_entry "$dir" task-a "$url" > "$dir/stdout" 2> "$dir/stderr" \
+    || fail "an unreadable merge request state blocked arming"
+  grep -qxF "pr=$url" "$dir/home/state/task-a.meta" \
+    || fail "an unreadable state was not recorded"
+  ! grep -q '^pr_head=' "$dir/home/state/task-a.meta" \
+    || fail "a non-JSON forge answer produced a recorded head"
+
+  # Without jq that view cannot be read, so the watch arms as it did before
+  # the view existed: no draft check, even on a draft, and no recorded head.
+  # That holds on a home without the degraded watch, which needs jq for its
+  # own baseline and refuses to arm without it; make_case seeds that flag.
+  dir=$(make_case gitlab-arm-nojq)
+  rm -f "$dir/home/config/pr-degraded-watch"
+  write_task_meta "$dir"
+  nojq="$dir/nojq"
+  mkdir -p "$nojq"
+  while IFS= read -r bindir; do
+    [ -d "$bindir" ] || continue
+    for entry in "$bindir"/*; do
+      [ -e "$entry" ] || continue
+      name=$(basename "$entry")
+      [ "$name" = jq ] && continue
+      [ -e "$nojq/$name" ] || ln -s "$entry" "$nojq/$name" 2>/dev/null
+    done
+  done <<EOF
+$dir/fakebin
+$(printf '%s\n' "$BASE_PATH" | tr ':' '\n')
+EOF
+  ! PATH="$nojq" command -v jq >/dev/null 2>&1 \
+    || fail "the jq-free search path still resolved jq"
+  set +e
+  out=$(FM_TEST_GLAB_JSON=1 FM_TEST_GLAB_MR_WIP=true FM_ROOT_OVERRIDE="$dir/root" FM_HOME="$dir/home" \
+    FM_TEST_GUARD_LOG="$dir/guard.log" FM_TEST_GLAB_LOG="$dir/glab.log" \
+    PATH="$nojq" "$PR_CHECK" task-a "$url" 2>&1); rc=$?
+  set -e
+  [ "$rc" -eq 0 ] || fail "arming a GitLab watch refused with jq absent: $out"
+  grep -qxF "pr=$url" "$dir/home/state/task-a.meta" \
+    || fail "arming with jq absent did not record the GitLab merge request URL"
+  ! grep -q '^pr_head=' "$dir/home/state/task-a.meta" \
+    || fail "arming with jq absent recorded a head it could not read"
+  [ -f "$dir/home/state/task-a.check.sh" ] || fail "arming with jq absent did not arm the poll"
+
+  pass "arming a GitLab merge request records its head and refuses a draft, and arms without either when jq is absent"
+}
+
 test_secondmate_record_refuses_a_pr_watch() {
   local dir rc
   dir=$(make_case secondmate-refuses-watch)
@@ -886,7 +984,12 @@ test_merge_rerecord_refreshes_before_refusing() {
   sha=$(git -C "$dir/wt" rev-parse HEAD)
   git -C "$dir/wt" update-ref refs/remotes/no-mistakes/fm/task-a "$sha"
 
-  FM_PR_CHECK_MERGE=1 run_check_entry "$dir" task-a "$url" > "$dir/stdout" 2> "$dir/stderr" \
+  # In no-mistakes mode a head the forge reports is the named head and already
+  # on the forge, so the re-record skips the reachability gate for it, as it
+  # does for a GitHub pull request; both halves of this case model a merge
+  # request whose view reports no head, so the gate still refreshes and
+  # refuses, or refreshes and accepts, for GitLab.
+  FM_TEST_GLAB_MR_SHA='' FM_PR_CHECK_MERGE=1 run_check_entry "$dir" task-a "$url" > "$dir/stdout" 2> "$dir/stderr" \
     && fail "the merge-time re-record registered an unpushed head"
   grep -Fq "named head $sha is unreachable outside the worker copy" "$dir/stderr" \
     || fail "the merge-time refusal did not name the unpushed head: $(cat "$dir/stderr")"
@@ -897,7 +1000,7 @@ test_merge_rerecord_refreshes_before_refusing() {
   git -C "$origin" fetch -q "$dir/wt" "HEAD:refs/heads/fm/task-a"
   ! git -C "$dir/wt" rev-parse -q --verify refs/remotes/origin/fm/task-a >/dev/null \
     || fail "fixture: the copy already tracks origin's branch"
-  FM_PR_CHECK_MERGE=1 run_check_entry "$dir" task-a "$url" > "$dir/stdout" 2> "$dir/stderr" \
+  FM_TEST_GLAB_MR_SHA='' FM_PR_CHECK_MERGE=1 run_check_entry "$dir" task-a "$url" > "$dir/stdout" 2> "$dir/stderr" \
     || fail "the merge-time re-record refused a head origin holds: $(cat "$dir/stderr")"
   grep -qxF "pr=$url" "$state/task-a.meta" || fail "the merge-time re-record did not record pr="
   [ "$(git -C "$dir/wt" rev-parse refs/remotes/origin/fm/task-a)" = "$sha" ] \
@@ -2108,7 +2211,13 @@ test_degraded_watch_opt_in_absent_preserves_merged_only_behavior() {
     run_check_entry "$dir" task-a https://gitlab.example/group/subgroup/project/-/merge_requests/7 \
       > "$dir/register.out" 2> "$dir/register.err" \
     || fail "flag-absent GitLab registration failed: $(cat "$dir/register.err")"
-  [ ! -s "$dir/glab.log" ] || fail "flag-absent registration performed a GitLab baseline read"
+  # The record read for the draft refusal and pr_head is the GitLab twin of
+  # the GitHub isDraft and headRefOid reads and is not opt-in; the baseline
+  # is, so no marker is written and no pipeline or train detail is read.
+  [ ! -e "$dir/home/state/task-a.pr-poll-degraded" ] \
+    || fail "flag-absent registration wrote a degraded baseline marker"
+  ! grep -qE ' api .*(merge_trains|pipelines)' "$dir/glab.log" \
+    || fail "flag-absent registration performed a GitLab baseline read: $(cat "$dir/glab.log")"
   [ -e "$dir/home/state/task-a.check.sh" ] || fail "flag-absent registration did not preserve the merged poll"
   pass "degraded wake reads are opt-in; absent flag keeps GitHub and GitLab polls merged-only, silent, and baseline-free"
 }
@@ -2392,8 +2501,10 @@ test_arming_baselines_an_already_degraded_change() {
     || fail "watcher did not wake for a pipeline that failed after the ready report"
   pass "arming baselines an already degraded change so only a later failure wakes"
 
-  # The baseline is read before the poll is published and under the task's
-  # control lock, so a watcher read can never fall between the two.
+  # The draft and head read precedes the lock, as the GitHub head read does;
+  # the baseline is the last read before the poll is published and falls
+  # under the task's control lock, so a watcher read can never fall between
+  # the two.
   dir=$(make_case degraded-baseline-order)
   state="$dir/home/state"
   ln -sf "$REAL_JQ" "$dir/fakebin/jq"
@@ -2401,8 +2512,10 @@ test_arming_baselines_an_already_degraded_change() {
   FM_TEST_GLAB_ARMING_PROBE="$state" FM_TEST_GLAB_STATE=opened FM_TEST_GLAB_PIPELINE=failed FM_TEST_GLAB_TRAIN=car \
     run_check_entry "$dir" task-a "$url" >/dev/null 2>&1 \
     || fail "arming a GitLab watch for the baseline order failed"
-  [ "$(cat "$dir/glab.log.probe")" = 'published=no locked=yes' ] \
-    || fail "the arming baseline was not read before publishing under the control lock: $(cat "$dir/glab.log.probe")"
+  ! grep -q '^published=yes' "$dir/glab.log.probe" \
+    || fail "a merge request record read happened after the poll was published: $(tr '\n' ';' < "$dir/glab.log.probe")"
+  [ "$(tail -n 1 "$dir/glab.log.probe")" = 'published=no locked=yes' ] \
+    || fail "the arming baseline was not read before publishing under the control lock: $(tr '\n' ';' < "$dir/glab.log.probe")"
   [ -f "$state/task-a.check.sh" ] || fail "arming did not publish the poll after its baseline"
   [ ! -e "$state/.control-task-a.lock" ] || fail "arming left the task's control lock held"
   fm_pr_poll_degraded_already_notified "$state" task-a gitlab gitlab.example group/subgroup/project 7 pipeline=941 \
@@ -2519,9 +2632,11 @@ test_arming_baselines_an_already_degraded_change() {
   [ -e "$state/task-a.check.sh" ] || fail "an unreadable GitHub baseline read did not publish a poll"
   pass "an unreadable baseline read permits arming with an unknown baseline"
 
-  # The merge-time re-record makes no forge read of its own, so an unreadable
+  # The merge-time re-record never runs the baseline read, so an unreadable
   # forge cannot fail it before the merge's own live reads, and the watch's
-  # marker for that same PR stays exactly as the watcher left it.
+  # marker for that same PR stays exactly as the watcher left it. Its one
+  # forge read is the merge request record pr_head comes from, the same read
+  # the GitHub re-record makes through gh.
   dir=$(make_case degraded-baseline-merge-record)
   state="$dir/home/state"
   ln -sf "$REAL_JQ" "$dir/fakebin/jq"
@@ -2533,7 +2648,8 @@ test_arming_baselines_an_already_degraded_change() {
   : > "$dir/glab.log"
   FM_PR_CHECK_MERGE=1 FM_TEST_GLAB_FAIL=1 run_check_entry "$dir" task-a "$url" >/dev/null 2>"$dir/merge-record.err" \
     || fail "the merge-time re-record failed on an unreadable forge: $(cat "$dir/merge-record.err")"
-  [ ! -s "$dir/glab.log" ] || fail "the merge-time re-record read the forge: $(cat "$dir/glab.log")"
+  [ "$(sort -u "$dir/glab.log")" = 'mr view 7 -R https://gitlab.example/group/subgroup/project -F json' ] \
+    || fail "the merge-time re-record read the forge beyond the merge request record: $(cat "$dir/glab.log")"
   cmp -s "$dir/marker.before" "$state/task-a.pr-poll-degraded" \
     || fail "the merge-time re-record changed the watch's degraded marker"
   fm_pr_poll_artifacts_valid "$state" task-a "$POLL" || fail "the merge-time re-record did not republish a valid poll"
@@ -5744,6 +5860,7 @@ test_retirement_queue_failure_and_receipt_tampering
 test_gitlab_merged_poll_retires
 test_invalid_entrypoints_have_zero_side_effects
 test_draft_pull_request_is_not_armed
+test_gitlab_arm_records_head_and_refuses_draft
 test_secondmate_record_refuses_a_pr_watch
 test_unpushed_named_head_refuses_registration
 test_direct_pr_unpushed_commit_refuses_registration

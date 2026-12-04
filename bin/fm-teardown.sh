@@ -49,8 +49,7 @@
 # refresh_remote_refs has updated those refs from each remote when the local ones
 # do not show the work, OR - for a
 # normal ship task whose commits are not so reachable - when its PR is merged and
-# the forge (GitHub, Forgejo, or - only when config/park-on-review or
-# config/auto-land opts this home in - a GitLab merge request) reports a PR head
+# the forge (GitHub, Forgejo, or GitLab) reports a PR head
 # that contains the current local work, or its content is
 # already present in the up-to-date default branch. This recognizes the common
 # squash-merge-then-delete-branch flow, where the branch's own commits live nowhere
@@ -70,7 +69,15 @@
 # up a merged PR whose head branch matches the worktree's branch, fetching its head
 # via refs/pull/<n>/head when the branch itself was deleted. So a missing pr= never
 # by itself causes a false refusal of landed work.
-# A gh lookup error falls back to the content check; if that is also inconclusive,
+# A recorded GitLab merge-request pr= takes its own proof: the merged state is
+# read through fm_pr_gitlab_read_record (plain glab) and its head fetched from
+# refs/merge-requests/<iid>/head, the ref GitLab keeps for every merge request
+# including a merged one, with the same containment checks. Both identities are
+# bound first: the worktree's origin remote must resolve to the same GitLab
+# host and project the recorded URL names (fm_pr_gitlab_origin_matches), so a
+# merged merge request in one project can never authorize cleanup through a
+# same-numbered merge request of another project the origin happens to serve.
+# A forge lookup error falls back to the content check; if that is also inconclusive,
 # teardown refuses rather than risk discarding unlanded work.
 # A merge-tree option or execution error reports the content-landed proof as
 # unavailable. The merge-tree --write-tree proof requires Git 2.38 or newer.
@@ -1730,23 +1737,56 @@ $unpushed
 EOF
 }
 
-# Is the worktree's PR merged for local work contained in that PR? Resolves the
-# PR from the recorded pr= URL first, then from the branch name, and asks the
-# forge for both the PR state and head: a recorded Forgejo URL is read through
-# tea (fm_pr_forgejo_read_record), a recorded GitLab merge request through glab
-# (fm_pr_gitlab_read_record, whose head is the MR's own head rather than the
-# squash or merge-train commit main received) when gitlab_mr_landing_opted_in,
-# and everything else through GitHub. Returns
-# non-zero when the PR is not merged, the current work is not contained in the
-# PR head, no PR is found, or any forge read error occurs - the caller then
-# falls back to the content check.
-# The GitLab merged-MR read is opt-in with the park-on-review flags
-# (bin/fm-park.sh, docs/configuration.md "Park on review"); without either a
-# GitLab MR goes through the GitHub read like any other target.
-gitlab_mr_landing_opted_in() {
-  [ -e "$CONFIG/park-on-review" ] || [ -e "$CONFIG/auto-land" ]
+# The head commit of the recorded GitLab merge request, fetched from the
+# ref GitLab keeps for every merge request including a merged one, so the
+# containment proof below runs on the same ref-based head the GitHub path
+# uses rather than on metadata.
+fetch_merge_request_head() {  # <iid>
+  local iid=$1 resolved
+  git -C "$WT" remote get-url origin >/dev/null 2>&1 || return 1
+  git -C "$WT" fetch --quiet origin \
+    "+refs/merge-requests/$iid/head:refs/fm-review/mr/$iid/head" >/dev/null 2>&1 || return 1
+  resolved=$(git -C "$WT" rev-parse --verify "refs/fm-review/mr/$iid/head^{commit}" 2>/dev/null) || return 1
+  [ -n "$resolved" ] || return 1
+  printf '%s' "$resolved"
 }
 
+# Is the recorded GitLab merge request merged with the worktree's local work
+# contained in its head? The state comes from fm_pr_gitlab_read_record,
+# addressed through the parsed URL identity and never through a configured
+# default host, and the head from refs/merge-requests/<iid>/head on the
+# worktree's origin remote - trusted only after fm_pr_gitlab_origin_matches
+# binds that remote to the same host and project the URL names, because the
+# fetch is addressed by merge request number alone. Returns non-zero when the
+# merge request is not merged, the origin names another project, the current
+# work is not contained in its head, or any read fails -
+# the caller falls back to the content check.
+gitlab_mr_is_merged() {
+  local head current landed=0
+  fm_pr_url_parse "$PR_URL" || return 1
+  [ "$FM_PR_PROVIDER" = gitlab ] || return 1
+  fm_pr_gitlab_origin_matches "$WT" "$FM_PR_HOST" "$FM_PR_PATH" || return 1
+  fm_pr_gitlab_read_record "$FM_PR_HOST" "$FM_PR_PATH" "$FM_PR_NUMBER" || return 1
+  [ "$FM_PR_RECORD_MERGED" = true ] || return 1
+  head=$(fetch_merge_request_head "$FM_PR_NUMBER") || return 1
+  current=$(git -C "$WT" rev-parse --verify HEAD 2>/dev/null) || return 1
+  if git -C "$WT" merge-base --is-ancestor "$current" "$head" 2>/dev/null; then
+    landed=1
+  elif unpushed_patches_are_in_pr_head "$head"; then
+    landed=1
+  fi
+  [ "$landed" = 1 ] || return 1
+  return 0
+}
+
+# Is the worktree's PR merged for local work contained in that PR? Resolves the
+# PR from the recorded pr= URL first, then from the branch name, and asks the
+# forge for both the PR state and head - GitHub through gh, GitLab through
+# fm_pr_gitlab_read_record with its head fetched from
+# refs/merge-requests/<iid>/head, and a recorded Forgejo URL through tea
+# (fm_pr_forgejo_read_record). Returns non-zero when the PR is not merged,
+# the current work is not contained in the PR head, no PR is found, or any
+# forge read error occurs - the caller then falls back to the content check.
 pr_is_merged() {
   local branch=$1 target view state remainder head resolved_url current landed=0
   if [ -n "$PR_URL" ]; then
@@ -1755,14 +1795,13 @@ pr_is_merged() {
     target=$(fm_pr_number_from_branch "$WT" "$branch") || return 1
   fi
   [ -n "$target" ] || return 1
+  # A merge-request target can only be the recorded pr= itself, because the
+  # branch lookup above is GitHub-only, so its whole proof is MR-shaped.
+  case "$target" in
+    *"/-/merge_requests/"*) gitlab_mr_is_merged; return $? ;;
+  esac
   if fm_pr_url_parse "$target" && [ "$FM_PR_PROVIDER" = forgejo ]; then
     fm_pr_forgejo_read_record "$FM_PR_HOST" "$FM_PR_PATH" "$FM_PR_NUMBER" || return 1
-    [ "$FM_PR_RECORD_MERGED" = true ] || return 1
-    head=$FM_PR_RECORD_HEAD
-    fm_pr_head_valid "$head" || return 1
-    resolved_url=$FM_PR_URL
-  elif gitlab_mr_landing_opted_in && fm_pr_url_parse "$target" && [ "$FM_PR_PROVIDER" = gitlab ]; then
-    fm_pr_gitlab_read_record "$FM_PR_HOST" "$FM_PR_PATH" "$FM_PR_NUMBER" || return 1
     [ "$FM_PR_RECORD_MERGED" = true ] || return 1
     head=$FM_PR_RECORD_HEAD
     fm_pr_head_valid "$head" || return 1
