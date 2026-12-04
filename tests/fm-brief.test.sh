@@ -228,6 +228,10 @@ test_ship_modes_generate_clean_briefs() {
 # contract line so bin/fm-spawn.sh can check it against the registry. A brief
 # with no --forge renders the unchanged gh-axi wording. The forge is a ship
 # input only, and the closed set refuses anything else.
+# --forge gitlab names glab-axi alongside gh-axi in the forge-CLI rule and in
+# the direct-PR Definition of done's own open-a-merge-request line, and a
+# no-mistakes gitlab brief's draft readback reads the pipeline's merge request
+# with glab-axi too.
 test_forge_selection_renders_correct_cli() {
   local home brief out rc
   home="$TMP_ROOT/forge-home"
@@ -280,6 +284,33 @@ test_forge_selection_renders_correct_cli() {
   assert_no_grep 'gh-axi pr ready' "$brief" \
     "a no-mistakes --forge forgejo DOD must not send the worker to gh-axi to clear a draft"
 
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-forge-gitlab some-proj --mode direct-PR --forge gitlab >/dev/null 2>&1 \
+    || fail "--forge gitlab should scaffold a direct-PR ship brief"
+  brief="$home/data/brief-forge-gitlab/brief.md"
+  assert_grep "3. Use glab-axi for GitLab operations, gh-axi for GitHub operations, and chrome-devtools-axi for browser operations." "$brief" \
+    "--forge gitlab must render the glab-axi Rule 3 line"
+  # shellcheck disable=SC2016 # Backticks are literal generated brief text.
+  assert_grep 'open a merge request with `glab-axi`' "$brief" \
+    "--forge gitlab's direct-PR DOD must tell the worker to open the merge request with glab-axi"
+  grep -qx "Delivery contract: mode=direct-PR forge=gitlab" "$brief" \
+    || fail "--forge gitlab must mark the delivery contract line for the spawn's registry check"
+
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-forge-gitlab-nm some-proj --mode no-mistakes --forge gitlab >/dev/null 2>&1 \
+    || fail "--forge gitlab should scaffold a no-mistakes ship brief"
+  brief="$home/data/brief-forge-gitlab-nm/brief.md"
+  # The pipeline's publish on a GitLab remote is a merge request, so the
+  # no-mistakes draft readback reads and clears it with glab-axi.
+  # shellcheck disable=SC2016 # Backticks are literal generated brief text.
+  assert_grep 'confirm it is not a draft (`glab-axi mr view <iid> --full` must print `draft: no`' "$brief" \
+    "a no-mistakes --forge gitlab DOD must read the draft state back with glab-axi"
+  # shellcheck disable=SC2016 # Backticks are literal generated brief text.
+  assert_grep 'mark it ready with `glab-axi mr update <iid> --ready`' "$brief" \
+    "a no-mistakes --forge gitlab DOD must clear a draft with glab-axi"
+  assert_no_grep 'gh-axi pr view' "$brief" \
+    "a no-mistakes --forge gitlab DOD must not read the merge request's draft state with gh-axi"
+  assert_no_grep 'gh-axi pr ready' "$brief" \
+    "a no-mistakes --forge gitlab DOD must not send the worker to gh-axi to clear a draft"
+
   while IFS='|' read -r label args expect; do
     [ -n "$label" ] || continue
     # shellcheck disable=SC2086 # The row's arguments must split into words.
@@ -288,14 +319,71 @@ test_forge_selection_renders_correct_cli() {
     assert_contains "$out" "$expect" "$label was refused without its reason"
     [ ! -e "$home/data/brief-forge-bad/brief.md" ] || fail "$label left a brief behind"
   done <<'ROWS'
-a value outside the closed set|--mode direct-PR --forge gitlab|expected none, gerrit, or forgejo
-the removed github value|--mode direct-PR --forge github|expected none, gerrit, or forgejo
+a value outside the closed set|--mode direct-PR --forge bitbucket|expected none, gerrit, gitlab, forgejo, or external
+the removed github value|--mode direct-PR --forge github|expected none, gerrit, gitlab, forgejo, or external
 forgejo on local-only|--mode local-only --forge forgejo|cannot ship mode=local-only
+gitlab on local-only|--mode local-only --forge gitlab|cannot ship mode=local-only
 a shape on forgejo|--mode direct-PR --forge forgejo --shape squash|--shape applies only with --forge gerrit
 forgejo on a scout|--scout --forge forgejo|apply only to ship briefs
 ROWS
 
-  pass "fm-brief.sh: --forge forgejo names tea in Rule 3, the direct-PR DOD, and the draft read-back, marks the delivery contract, and the closed set refuses everything else"
+  pass "fm-brief.sh: --forge forgejo and gitlab name their forge CLI in Rule 3 and the delivery contract, the draft read-back matches each forge's publish path, and the closed set refuses everything else"
+}
+
+# --forge external renders the external review rail from bin/fm-dod-lib.sh: a
+# first rule that forbids every task push, the review-tool contract, and the
+# home's adapter body. It is direct-PR only, carries no base branch, and needs
+# config/external-review.md; an adapter that tries to carry its own delivery
+# contract line is refused.
+test_forge_external_renders_the_review_rail() {
+  local home brief out rc
+  home="$TMP_ROOT/forge-external-home"
+  mkdir -p "$home/data" "$home/config"
+  out=$(FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-ext-noadapter some-proj --mode direct-PR --forge external 2>&1); rc=$?
+  expect_code 1 "$rc" "--forge external without an adapter must be refused"
+  assert_contains "$out" "external-review.md" "the missing-adapter refusal did not name the file"
+  [ ! -e "$home/data/brief-ext-noadapter/brief.md" ] || fail "a refused external scaffold left a brief behind"
+
+  printf '%s\n' 'Delivery contract: mode=direct-PR' > "$home/config/external-review.md"
+  out=$(FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-ext-contract some-proj --mode direct-PR --forge external 2>&1); rc=$?
+  expect_code 1 "$rc" "an adapter carrying a delivery contract line must be refused"
+  assert_contains "$out" "must not carry a 'Delivery contract: mode=' line" "the adapter contract refusal did not say why"
+
+  # shellcheck disable=SC2016 # Backticks are literal adapter text.
+  printf '%s\n' 'Run `review-tool upload --draft`.' > "$home/config/external-review.md"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-ext some-proj --mode direct-PR --forge external >/dev/null 2>&1 \
+    || fail "--forge external should scaffold a direct-PR ship brief"
+  brief="$home/data/brief-ext/brief.md"
+  grep -qx "Delivery contract: mode=direct-PR forge=external" "$brief" \
+    || fail "--forge external must mark the delivery contract line for the spawn's registry check"
+  # shellcheck disable=SC2016 # Backticks are literal generated brief text.
+  assert_grep '1. Never push to `origin`' "$brief" "--forge external must forbid the origin push in rule 1"
+  assert_grep "Publish only through the review tool your Definition of done names" "$brief" \
+    "--forge external must not send the worker to a forge CLI in rule 3"
+  assert_grep "## Review tool instructions (home configuration)" "$brief" "--forge external must render the adapter section"
+  assert_grep "review-tool upload --draft" "$brief" "--forge external must render the adapter body"
+  assert_no_grep "personal backup remote" "$brief" "--forge external offered a backup nobody configured"
+
+  printf 'backup\n' > "$home/config/external-review-backup"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-ext-backup some-proj --mode direct-PR --forge external >/dev/null 2>&1 \
+    || fail "--forge external with a backup should scaffold"
+  # shellcheck disable=SC2016 # Backticks are literal generated brief text.
+  assert_grep '`git push backup HEAD:refs/heads/backup/brief-ext-backup`' "$home/data/brief-ext-backup/brief.md" \
+    "--forge external with a backup must name the durable copy"
+
+  while IFS='|' read -r label args expect; do
+    [ -n "$label" ] || continue
+    # shellcheck disable=SC2086 # The row's arguments must split into words.
+    out=$(FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-ext-bad some-proj $args 2>&1); rc=$?
+    expect_code 1 "$rc" "$label must be refused"
+    assert_contains "$out" "$expect" "$label was refused without its reason"
+    [ ! -e "$home/data/brief-ext-bad/brief.md" ] || fail "$label left a brief behind"
+  done <<'ROWS'
+external on no-mistakes|--mode no-mistakes --forge external|ships direct-PR only for now
+external on local-only|--mode local-only --forge external|cannot ship mode=local-only
+external with a base branch|--mode direct-PR --forge external --base-branch release|not supported on forge=external
+ROWS
+  pass "fm-brief.sh: --forge external renders the no-push rule, the review contract, and the adapter, and refuses every impossible shape"
 }
 
 # A ship task's delivery mode is firstmate's per-task decision, so a missing or
@@ -610,10 +698,11 @@ test_herdr_lab_contract_is_explicit_and_complete() {
     "Herdr lab brief missing the per-call session option contract"
   assert_grep "direct \`herdr server stop\`" "$brief" \
     "Herdr lab brief missing the forbidden server-global command list"
-  assert_grep "records the live default session before provisioning" "$brief" \
-    "Herdr lab brief missing the before tripwire"
-  assert_grep "verifies the identical fleet state after teardown" "$brief" \
-    "Herdr lab brief missing the after tripwire"
+  # shellcheck disable=SC2016 # literal backticks are matched verbatim
+  assert_grep 'See the `bin/fm-herdr-lab.sh` header for the fleet-state tripwire and `FM_HERDR_LAB_FLEET_SESSION` rule.' "$brief" \
+    "Herdr lab brief missing the tripwire owner pointer"
+  assert_grep "A missing, stopped, or changed fleet session is a hard tripwire failure" "$brief" \
+    "Herdr lab brief missing the hard tripwire failure guidance"
   assert_no_grep "Herdr lifecycle declaration - NOT ENABLED" "$brief" \
     "Herdr lab brief retained the unguarded declaration"
   pass "fm-brief.sh: --herdr-lab emits the complete hard safety contract"
@@ -783,6 +872,8 @@ test_secondmate_marked_request_reporting_contract() {
     "secondmate charter lost the mechanical helper invocation"
   assert_grep 'do not pass a status path' "$brief" \
     "secondmate charter still tells the mate to pass a hand path to the helper"
+  assert_no_grep '--task <child>' "$brief" \
+    "default charter must not request opt-in child results"
   assert_grep 'For a terse result, a status line is the whole answer.' "$brief" \
     "secondmate charter lost terse result reporting"
   assert_grep 'append a status line that points to that doc' "$brief" \
@@ -797,7 +888,24 @@ test_secondmate_marked_request_reporting_contract() {
     "secondmate charter did not name a landed merge as a reporting trigger"
   assert_grep 'States: working, needs-decision, blocked, paused, done, failed.' "$brief" \
     "secondmate charter changed the preserved status vocabulary"
-  pass "fm-brief.sh: marked requests avoid generic acknowledgements and preserve material reporting"
+  mkdir -p "$home/config"
+  touch "$home/config/wait-no-turns" "$home/config/fleet-ledger" "$home/config/ready-after-green"
+  FM_HOME="$home" FM_SECONDMATE_CHARTER='Handle routed domain work.' \
+    "$ROOT/bin/fm-brief.sh" existing-settings --secondmate --no-projects >/dev/null 2>&1
+  assert_no_grep '--task <child>' "$home/data/existing-settings/brief.md" \
+    "pre-existing settings must not enable child results"
+  touch "$home/config/reply-child-state"
+  FM_HOME="$home" FM_SECONDMATE_CHARTER='Handle routed domain work.' \
+    "$ROOT/bin/fm-brief.sh" child-results --secondmate --no-projects >/dev/null 2>&1
+  brief="$home/data/child-results/brief.md"
+  # shellcheck disable=SC2016 # Backticks are literal generated brief text.
+  assert_grep 'run `bin/fm-secondmate-report.sh --task <child> <verb> <corr_id> <note>` with `--task <child>` before the verb' "$brief" \
+    "opted-in charter lost the child-report invocation"
+  assert_grep 'reads the overall result from that verdict, never from your verb' "$brief" \
+    "opted-in charter lost the child verdict rule"
+  assert_grep 'When this home also has' "$brief" \
+    "charter must require the mate to opt in separately"
+  pass "fm-brief.sh: marked requests preserve material reporting and make child results opt-in"
 }
 
 test_secondmate_directory_paths_are_absolute_and_output_is_stable() {
@@ -1010,15 +1118,17 @@ test_ship_and_scout_teach_validation_round_pause() {
     brief="$home/data/$id/brief.md"
     assert_grep "your own validation round, which you declare once just before its blocking hold" "$brief" \
       "$kind brief did not teach workers to declare their validation-round wait before holding it"
-    assert_grep "append \`paused:\` once just before its first blocking command, then stay in the command" "$brief" \
+    assert_grep "append \`paused [wait=job] [at=<epoch>]:\` once just before its first blocking command, then stay in the command" "$brief" \
       "$kind brief's Waiting section does not declare the validation round once and then hold it"
     assert_no_grep "is not a \`paused:\` wait" "$brief" \
       "$kind brief still tells workers never to declare a wait they hold in a command"
+    assert_no_grep "heavy-test slot" "$brief" \
+      "$kind brief names a heavy-test slot that nothing defines"
     assert_grep "your own validation round" "$brief" \
       "$kind brief did not teach workers to declare their validation-round wait"
     assert_grep 'Before ending your turn with your own background shell or monitor still running' "$brief" \
       "$kind brief did not require declaring a background-work wait"
-    assert_grep 'before waiting on your own pipeline run or a long foreground command' "$brief" \
+    assert_grep 'before waiting on your own pipeline run, a long foreground command, or your own validation round' "$brief" \
       "$kind brief did not require declaring a pipeline or foreground wait"
     assert_grep 'Firstmate may still raise one first-sight alert' "$brief" \
       "$kind brief incorrectly promised to suppress the first alert"
@@ -1045,6 +1155,29 @@ test_scout_and_secondmate_load_decision_hold_policy() {
   assert_grep "load \`captain-hold-lifecycle\`" "$charter" \
     "secondmate charter did not load the shared captain-call policy for detailed investigations"
   pass "fm-brief.sh: investigation and visual-review completions load the shared decision policy"
+}
+
+test_scout_completion_write_exception_is_task_scoped() {
+  local home id brief command
+  home="$TMP_ROOT/scout completion home"
+  mkdir -p "$home/data"
+  for id in inventory-alpha inventory-beta; do
+    FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" sample --scout >/dev/null \
+      || fail "scout completion scaffold failed"
+    brief="$home/data/$id/brief.md"
+    command="FM_HOME='$home' bash '$ROOT/bin/fm-captain-hold.sh' complete '$id' --none"
+    assert_grep "except for the task's empty-inventory attestation through \`fm-captain-hold.sh complete --none\`, exactly as specified under Definition of done." "$brief" \
+      "scout outside-write rule did not name its exact completion gate"
+    assert_grep "Only when the reviewed inventory is empty, run \`$command\`." "$brief" \
+      "scout did not receive the empty-inventory command for its own task and home"
+    assert_grep 'This exception permits only that command, not direct metadata edits, another task, or any backlog write.' "$brief" \
+      "scout completion exception granted broader write authority"
+    assert_grep 'If any captain call remains, ask firstmate to register the inventory and attest completion before you report done.' "$brief" \
+      "scout was instructed to write a non-empty inventory itself"
+    assert_grep 'If the command refuses, report the refusal to firstmate and stop rather than bypassing the completion gate.' "$brief" \
+      "scout was allowed to bypass a refused completion"
+  done
+  pass "fm-brief.sh: scouts may attest only their own empty inventory through the guarded command"
 }
 
 # A scout brief offers the Lavish review loop for every compatible board version,
@@ -1110,6 +1243,37 @@ test_scout_and_secondmate_scaffold() {
   pass "fm-brief: scout and secondmate code paths still scaffold well-formed briefs"
 }
 
+# Contract: the inbox listing the brief tells a worker to run succeeds silently
+# on an empty or absent inbox and lists messages in numeric order, in bash and zsh.
+test_inbox_listing_command_is_safe_on_empty_inbox() {
+  local home brief cmd inbox shell_name out status
+  home="$TMP_ROOT/inbox-listing-home"
+  mkdir -p "$home/data" "$home/config"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-inbox-list some-proj --mode no-mistakes >/dev/null 2>&1 \
+    || fail "fm-brief.sh ship scaffold exited non-zero"
+  brief="$home/data/brief-inbox-list/brief.md"
+  # shellcheck disable=SC2016
+  cmd=$(sed -n 's/.*list them with `\(find [^`]*\)`.*/\1/p' "$brief" | head -1)
+  [ -n "$cmd" ] || fail "the brief does not give a find-based inbox listing command"
+  inbox="$home/state/brief-inbox-list.inbox"
+  for shell_name in bash zsh; do
+    command -v "$shell_name" >/dev/null 2>&1 || continue
+    rm -rf "$inbox"
+    status=0
+    out=$("$shell_name" -c "$cmd" 2>&1) || status=$?
+    [ "$status" -eq 0 ] && [ -z "$out" ] || fail "$shell_name: absent inbox listing was not silent success (exit $status): $out"
+    mkdir -p "$inbox"
+    status=0
+    out=$("$shell_name" -c "$cmd" 2>&1) || status=$?
+    [ "$status" -eq 0 ] && [ -z "$out" ] || fail "$shell_name: empty inbox listing was not silent success (exit $status): $out"
+    : > "$inbox/1000.msg"
+    : > "$inbox/999.msg"
+    out=$("$shell_name" -c "$cmd" 2>&1 | sed 's#.*/##' | tr '\n' ' ')
+    [ "$out" = "999.msg 1000.msg " ] || fail "$shell_name: messages not listed in numeric order: $out"
+  done
+  pass "fm-brief: inbox listing is silent on empty/absent inbox and numerically ordered"
+}
+
 # Contract: a waiting worker spends no turns. A decision wait ends the turn, an
 # external wait sleeps in one bounded blocking shell command sized per harness,
 # and a waiting worker neither polls its inbox nor polls a pipeline between holds.
@@ -1170,6 +1334,35 @@ test_wait_no_turns_absent_keeps_the_previous_brief() {
   assert_no_grep "issue the same foreground call again" "$brief" \
     "an absent flag still asked for the foreground reattach"
   pass "fm-brief: without config/wait-no-turns the brief and drive text stay as they were"
+}
+
+test_inbox_guidance_explains_marked_body_terminator() {
+  local home brief kind id
+  home="$TMP_ROOT/inbox-guidance"
+  for kind in no-mistakes scout secondmate; do
+    id="inbox-$kind"
+    case "$kind" in
+      no-mistakes)
+        FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" some-proj --mode no-mistakes >/dev/null \
+          || fail "ship scaffold failed"
+        ;;
+      scout)
+        FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" some-proj --scout >/dev/null \
+          || fail "scout scaffold failed"
+        ;;
+      secondmate)
+        FM_HOME="$home" FM_SECONDMATE_CHARTER='Supervise assigned work.' \
+          "$ROOT/bin/fm-brief.sh" "$id" --secondmate --no-projects >/dev/null \
+          || fail "secondmate scaffold failed"
+        ;;
+    esac
+    brief="$home/data/$id/brief.md"
+    assert_grep 'fm_task_inbox_body' "$brief" "$kind scaffold omitted the format-aware inbox reader"
+    assert_grep 'body-terminator=1' "$brief" "$kind scaffold omitted the body terminator marker"
+    assert_grep 'not part of the logical message body' "$brief" "$kind scaffold omitted the synthetic terminator meaning"
+    assert_grep 'preserve any intentional trailing newlines' "$brief" "$kind scaffold omitted trailing-newline preservation"
+  done
+  pass "fm-brief: inbox guidance explains marked synthetic terminators in every scaffold"
 }
 
 test_worker_role_scope() {
@@ -1321,6 +1514,62 @@ test_base_branch_is_rendered_and_bounded() {
     [ ! -e "$home/data/$id/brief.md" ] || fail "a refused --base-branch scaffold wrote $id"
   done
   pass "fm-brief.sh: --base-branch records the base, targets the PR at it, and is refused where no PR carries it"
+}
+
+# --closes carries the issue a no-mistakes ship fixes. Set, the brief tells the
+# worker to pass --closes on every run it starts and, when the worker owns the PR
+# body, to write a plain Closes line; unset, the brief carries no trace of it.
+test_closes_is_rendered_only_when_set() {
+  local home out rc brief id
+  home="$TMP_ROOT/closes-home"
+  mkdir -p "$home/data"
+
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-closes-nm some-proj --mode no-mistakes --closes 8504 >/dev/null 2>&1 \
+    || fail "no-mistakes --closes should scaffold"
+  brief="$home/data/brief-closes-nm/brief.md"
+  assert_grep 'Delivery contract: mode=no-mistakes closes=8504' "$brief" \
+    "the delivery contract line does not record the linked issue"
+  # shellcheck disable=SC2016  # literal backticks in rendered prose must stay unexpanded
+  assert_grep 'pass `--closes 8504` on every `no-mistakes axi run` that starts a run' "$brief" \
+    "the no-mistakes drive instruction does not pass --closes on every run start"
+  ! grep -q 'Closes #8504' "$brief" || fail "the pipeline-written PR path told the worker to write a Closes line"
+
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-closes-manual some-proj --mode no-mistakes --pr manual --closes 8504 >/dev/null 2>&1 \
+    || fail "pr=manual --closes should scaffold"
+  brief="$home/data/brief-closes-manual/brief.md"
+  assert_grep 'Delivery contract: mode=no-mistakes closes=8504 pr=manual' "$brief" \
+    "the pr=manual contract line does not record the linked issue"
+  ! grep -q -e '--closes' "$brief" || fail "the pr=manual brief asks for --closes, which no-mistakes refuses with --skip pr"
+  # shellcheck disable=SC2016
+  assert_grep 'put a plain `Closes #8504` line in the PR body you write' "$brief" \
+    "the pr=manual instruction does not name the plain Closes line"
+
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-closes-none some-proj --mode no-mistakes >/dev/null 2>&1 \
+    || fail "no-mistakes without --closes should scaffold"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-closes-none-manual some-proj --mode no-mistakes --pr manual >/dev/null 2>&1 \
+    || fail "pr=manual without --closes should scaffold"
+  for id in brief-closes-none brief-closes-none-manual; do
+    ! grep -q -e 'closes=' -e '--closes' -e 'Closes #' "$home/data/$id/brief.md" || fail "$id mentions a linked issue although none was given"
+  done
+
+  while IFS='|' read -r label args expect; do
+    [ -n "$label" ] || continue
+    # shellcheck disable=SC2086 # The row's arguments must split into words.
+    out=$(FM_HOME="$home" "$ROOT/bin/fm-brief.sh" brief-closes-bad some-proj $args 2>&1); rc=$?
+    expect_code 1 "$rc" "$label must be refused"
+    assert_contains "$out" "$expect" "$label was refused without its reason"
+    [ ! -e "$home/data/brief-closes-bad/brief.md" ] || fail "$label left a brief behind"
+  done <<'ROWS'
+zero|--mode no-mistakes --closes 0|not a positive issue number
+leading zero|--mode no-mistakes --closes 08|not a positive issue number
+hash prefix|--mode no-mistakes --closes #8504|not a positive issue number
+words|--mode no-mistakes --closes fix-it|not a positive issue number
+empty|--mode no-mistakes --closes=|requires a positive issue number
+direct-PR|--mode direct-PR --closes 8504|no-mistakes pipeline only
+local-only|--mode local-only --closes 8504|no-mistakes pipeline only
+scout|--scout --closes 8504|applies only to ship briefs
+ROWS
+  pass "fm-brief.sh: --closes renders only when set, names the Closes line under pr=manual, and refuses everything but a positive number"
 }
 
 # (a) An unregistered/default project - no --branch-prefix passed at all - must
@@ -1524,6 +1773,13 @@ test_crewmate_scaffolds_forbid_pool_administration() {
   [ "$ship_rule" = "$scout_rule" ] \
     || fail "ship and scout shared-infrastructure rules have drifted apart"
 
+  ship_cd_rule=$(awk '/^8\. Never start a shell command with/,/^$/' "$home/data/brief-pool-no-mistakes/brief.md")
+  scout_cd_rule=$(awk '/^8\. Never start a shell command with/,/^$/' "$brief")
+  [ -n "$ship_cd_rule" ] || fail "ship brief emitted no leading-cd rule"
+  [ "$ship_cd_rule" = "$scout_cd_rule" ] \
+    || fail "scout brief leading-cd rule is missing or differs from the ship brief"
+  assert_grep "every sub-agent you launch" "$brief" "scout brief did not pass the leading-cd rule to sub-agents"
+
   # The daemon half of the rule survived the fold.
   assert_grep "no-mistakes" "$brief" "scout brief lost the shared no-mistakes daemon rule"
   # shellcheck disable=SC2016 # Literal backticks and braces must remain unexpanded.
@@ -1547,6 +1803,7 @@ test_no_heredoc_in_command_substitution
 test_help_includes_entire_header
 test_ship_modes_generate_clean_briefs
 test_forge_selection_renders_correct_cli
+test_forge_external_renders_the_review_rail
 test_ship_mode_is_required_and_closed_set
 test_ship_mode_is_explicit_not_registry
 test_delivery_flags_are_refused_where_they_do_not_apply
@@ -1567,12 +1824,16 @@ test_secondmate_directory_paths_are_absolute_and_output_is_stable
 test_pause_verb_override_renders_all_brief_scaffolds
 test_ship_and_scout_teach_validation_round_pause
 test_scout_and_secondmate_load_decision_hold_policy
+test_scout_completion_write_exception_is_task_scoped
 test_scout_and_secondmate_scaffold
 test_scout_lavish_line_follows_presentation_floor
+test_inbox_listing_command_is_safe_on_empty_inbox
 test_workers_wait_without_spending_turns
 test_wait_no_turns_absent_keeps_the_previous_brief
+test_inbox_guidance_explains_marked_body_terminator
 test_home_brief_include_is_appended_last
 test_base_branch_is_rendered_and_bounded
+test_closes_is_rendered_only_when_set
 test_ship_branch_prefix_defaults_to_legacy_fm
 test_ship_branch_prefix_override_is_consistent_across_modes
 test_ship_branch_prefix_empty_override_yields_bare_task_id
